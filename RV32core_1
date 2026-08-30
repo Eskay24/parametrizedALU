@@ -1,0 +1,1115 @@
+from myhdl import *
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Components (copied as-is from clause_master.py so this file is self-contained
+# and safe to import — clause_master.py currently runs simulations at import
+# time, which this file avoids)
+# ─────────────────────────────────────────────────────────────────────────────
+
+t_Op = enum('ADD', 'SUB', 'OR', 'NOR', 'AND', 'NAND', 'XOR', 'XNOR', 'MUL', 'DIV')
+t_State = enum('IDLE', 'CALC')
+
+# Used only by rv32_core's own instruction decode (not by the ALU). Deliberately
+# ordered/valued to match t_Op exactly for the ten values they share (ADD=0
+# through DIV=9), with ADDI added as an 11th value (10) — ADDI isn't a real ALU
+# opcode (it drives the ALU with t_Op.ADD, just with an immediate as operand B),
+# so it needs its own decoded-class value distinct from t_Op's.
+t_DecodedOp = enum('ADD', 'SUB', 'OR', 'NOR', 'AND', 'NAND', 'XOR', 'XNOR', 'MUL', 'DIV', 'ADDI',
+                    encoding='binary')
+
+
+@block
+def alu(data_in_1, data_in_2, carry_in, operation_result, carry_out,
+        clock_signal, opcode, negative_flag, zero_flag, overflow_flag, busy, start,
+        reset, width=8):
+
+    full_mask = (1 << width) - 1
+
+    comb_result   = Signal(intbv(0)[width:])
+    comb_carry    = Signal(bool(0))
+    comb_overflow = Signal(bool(0))
+
+    seq_result    = Signal(intbv(0)[width:])
+    seq_overflow  = Signal(bool(0))
+
+    state        = Signal(t_State.IDLE)
+    count        = Signal(intbv(0, min=0, max=width + 1))
+    accumulate   = Signal(intbv(0)[width:])
+    multiplicand = Signal(intbv(0)[width:])
+    multiplier   = Signal(intbv(0)[width:])
+    remainder    = Signal(intbv(0)[width:])
+    divisor      = Signal(intbv(0)[width:])
+    quotient_reg = Signal(intbv(0)[width:])
+
+    @always_comb
+    def comb_logic():
+        comb_result.next   = 0
+        comb_carry.next    = 0
+        comb_overflow.next = 0
+
+        if opcode == t_Op.ADD:
+            # `total` is deliberately an explicit (width+1)-bit intbv, not a
+            # bare Python int local. A bare local converts to Verilog's
+            # `integer` type, which is a fixed 32 bits regardless of what
+            # the expression actually needs — so for width=32 specifically,
+            # data_in_1 + data_in_2 + carry_in can require the 33rd bit
+            # (e.g. 0xFFFFFFFF + 1), and a 32-bit `integer` would silently
+            # wrap and lose exactly the carry bit this is trying to compute.
+            # Declaring `total` explicitly (width+1) bits wide makes the
+            # generated Verilog reg wide enough, and Verilog's
+            # context-determined width rules then correctly widen the whole
+            # right-hand expression to match rather than truncating it
+            # first — verified against Icarus Verilog directly, not just
+            # assumed from the language spec.
+            total = intbv(0)[width + 1:]
+            total[:] = data_in_1 + data_in_2 + carry_in
+            comb_result.next = total[width:0]
+            comb_carry.next  = total[width]
+            comb_overflow.next = (
+                (data_in_1[width - 1] == data_in_2[width - 1]) and
+                (bool(total[width - 1]) != bool(data_in_1[width - 1]))
+            )
+
+        elif opcode == t_Op.SUB:
+            # Same reasoning as ADD's `total` above — `diff` needs to be an
+            # explicit (width+1)-bit intbv so the subtraction is evaluated
+            # widely enough to correctly capture the borrow bit in Verilog,
+            # not just in the (unbounded-precision) Python simulation.
+            diff = intbv(0)[width + 1:]
+            diff[:] = (data_in_1 - data_in_2) & ((1 << (width + 1)) - 1)
+            comb_result.next = diff[width:0]
+            comb_carry.next  = diff[width]
+            comb_overflow.next = (
+                (data_in_1[width - 1] != data_in_2[width - 1]) and
+                (bool(diff[width - 1]) != bool(data_in_1[width - 1]))
+            )
+
+        elif opcode == t_Op.OR:
+            comb_result.next = (data_in_1 | data_in_2) & full_mask
+        elif opcode == t_Op.NOR:
+            comb_result.next = (~(data_in_1 | data_in_2)) & full_mask
+        elif opcode == t_Op.AND:
+            comb_result.next = (data_in_1 & data_in_2) & full_mask
+        elif opcode == t_Op.NAND:
+            comb_result.next = (~(data_in_1 & data_in_2)) & full_mask
+        elif opcode == t_Op.XOR:
+            comb_result.next = (data_in_1 ^ data_in_2) & full_mask
+        elif opcode == t_Op.XNOR:
+            comb_result.next = (~(data_in_1 ^ data_in_2)) & full_mask
+
+    @always(clock_signal.posedge)
+    def seq_logic():
+        if reset:
+            # Without this, `state`/`count` (and the other sequential
+            # registers) start undefined ('x') in real hardware — MyHDL's
+            # Signal always has a concrete initial value in simulation,
+            # which hides this, but a real flip-flop has no defined power-on
+            # state without an explicit reset network. Confirmed via direct
+            # Icarus Verilog testing: without this branch, `state == IDLE`
+            # compared against 'x' is itself 'x' (neither true nor false),
+            # so the FSM could never provably leave the undefined state.
+            state.next        = t_State.IDLE
+            count.next        = 0
+            accumulate.next   = 0
+            multiplicand.next = 0
+            multiplier.next   = 0
+            remainder.next    = 0
+            divisor.next      = 0
+            quotient_reg.next = 0
+            seq_result.next   = 0
+            seq_overflow.next = 0
+        elif state == t_State.IDLE:
+            # Launching a multi-cycle op requires an explicit one-cycle start
+            # pulse, not just "opcode happens to show MUL/DIV right now" —
+            # otherwise, since `opcode` has to keep showing MUL/DIV for the
+            # whole computation (out_mux needs it to select seq_result), the
+            # very next time state returns to IDLE with the same opcode still
+            # parked on the bus, this would auto-relaunch using stale
+            # internal registers. Requiring `start` decouples "launch" from
+            # "opcode's current value" entirely, which is what a real
+            # multi-cycle functional unit needs (a valid/start handshake).
+            if start and opcode == t_Op.MUL:
+                accumulate.next   = 0
+                multiplicand.next = data_in_1
+                multiplier.next   = data_in_2
+                count.next        = 0
+                seq_overflow.next = 0
+                state.next        = t_State.CALC
+
+            elif start and opcode == t_Op.DIV:
+                if data_in_2 != 0:
+                    remainder.next    = 0
+                    quotient_reg.next = data_in_1
+                    divisor.next      = data_in_2
+                    count.next        = 0
+                    seq_overflow.next = 0
+                    state.next        = t_State.CALC
+                else:
+                    seq_result.next   = full_mask
+                    seq_overflow.next = 1
+
+        elif state == t_State.CALC:
+            if opcode == t_Op.MUL:
+                if count < width:
+                    # Explicit unsigned (width)-bit intbv locals, not bare
+                    # int() casts — same reasoning as DIV's fix above. A
+                    # bare local becomes Verilog's signed `integer`, and
+                    # `multiplier_val >> 1` then converts to an ARITHMETIC
+                    # (sign-extending) shift `>>>` instead of the needed
+                    # logical shift, silently corrupting the loop for any
+                    # multiplier value with bit 31 set (checked directly in
+                    # the generated Verilog, not assumed).
+                    accumulate_val = intbv(0)[width:]
+                    accumulate_val[:] = accumulate
+                    multiplicand_val = intbv(0)[width:]
+                    multiplicand_val[:] = multiplicand
+                    multiplier_val = intbv(0)[width:]
+                    multiplier_val[:] = multiplier
+
+                    # Same reasoning as ADD/SUB's total/diff above: `partial`
+                    # needs (width+1) bits since accumulate_val +
+                    # multiplicand_val can require the 33rd bit, and
+                    # seq_overflow's `partial > full_mask` check specifically
+                    # depends on that headroom surviving into Verilog, not
+                    # just the Python simulation.
+                    partial = intbv(0)[width + 1:]
+                    partial[:] = accumulate_val
+
+                    if multiplier_val & 1:
+                        partial[:] = accumulate_val + multiplicand_val
+
+                    accumulate.next   = partial[width:0]
+                    multiplicand.next = (multiplicand_val << 1) & full_mask
+                    multiplier.next   = multiplier_val >> 1
+                    count.next        = count + 1
+
+                    if count == width - 1:
+                        seq_result.next   = partial[width:0]
+                        seq_overflow.next = 1 if (partial > full_mask) else 0
+                        state.next        = t_State.IDLE
+
+            elif opcode == t_Op.DIV:
+                if count < width:
+                    # Explicit unsigned (width)-bit intbv locals, not bare
+                    # int()/Python-int locals — a bare local converts to
+                    # Verilog's `integer` type, which is *signed*. Verified
+                    # via Icarus Verilog that this is a real, not
+                    # theoretical, bug: with the old int()-based locals,
+                    # dividing 0xFFFFFFFF by 0xFFFFFFFE (both with bit 31
+                    # set) gave 0xFFFFFFFA instead of the correct 1 — the
+                    # divisor got interpreted as -2 in the
+                    # shifted_remainder >= divisor_val comparison, which
+                    # drives the whole restoring-division algorithm.
+                    remainder_val = intbv(0)[width:]
+                    remainder_val[:] = remainder
+                    quotient_val = intbv(0)[width:]
+                    quotient_val[:] = quotient_reg
+                    divisor_val = intbv(0)[width:]
+                    divisor_val[:] = divisor
+
+                    shifted_remainder = intbv(0)[width:]
+                    shifted_remainder[:] = ((remainder_val << 1) |
+                                             ((quotient_val >> (width - 1)) & 1)) & full_mask
+                    shifted_quotient = intbv(0)[width:]
+                    shifted_quotient[:] = (quotient_val << 1) & full_mask
+
+                    q_bit = 0
+                    new_remainder = intbv(0)[width:]
+                    new_remainder[:] = shifted_remainder
+
+                    if shifted_remainder >= divisor_val:
+                        new_remainder[:] = (shifted_remainder - divisor_val) & full_mask
+                        q_bit = 1
+
+                    quotient_reg.next = (shifted_quotient | q_bit) & full_mask
+                    remainder.next    = new_remainder
+                    count.next        = count + 1
+
+                    if count == width - 1:
+                        seq_result.next   = (shifted_quotient | q_bit) & full_mask
+                        seq_overflow.next = 0
+                        state.next        = t_State.IDLE
+            else:
+                state.next = t_State.IDLE
+
+    @always_comb
+    def out_mux():
+        if opcode == t_Op.MUL or opcode == t_Op.DIV:
+            operation_result.next = seq_result
+            overflow_flag.next    = seq_overflow
+            carry_out.next        = False
+        else:
+            operation_result.next = comb_result
+            overflow_flag.next    = comb_overflow
+            carry_out.next        = comb_carry
+
+    @always_comb
+    def flags():
+        zero_flag.next     = (operation_result == 0)
+        negative_flag.next = operation_result[width - 1]
+
+    # busy is true exactly while a multi-cycle MUL/DIV is grinding through its
+    # bit-serial loop; state never enters CALC for single-cycle ops or for the
+    # divide-by-zero shortcut, so busy correctly reads 0 for those cases too.
+    @always_comb
+    def busy_flag():
+        busy.next = (state == t_State.CALC)
+
+    return comb_logic, seq_logic, out_mux, flags, busy_flag
+
+
+@block
+def RegisterFile(
+        clock, reset,
+        write_enable, write_addr, write_data,
+        read_addr_port_a, read_data_port_a,
+        read_addr_port_b, read_data_port_b,
+        NUM_REGISTERS=8, DATA_WIDTH=8):
+
+    register_array = [Signal(intbv(0)[DATA_WIDTH:]) for _ in range(NUM_REGISTERS)]
+
+    @always(clock.posedge)
+    def synchronous_write():
+        if reset == 1:
+            for reg_index in range(NUM_REGISTERS):
+                register_array[reg_index].next = 0
+        elif write_enable == 1:
+            if write_addr != 0:
+                register_array[write_addr].next = write_data
+
+    @always_comb
+    def combinational_read_port_a():
+        if read_addr_port_a == 0:
+            read_data_port_a.next = 0
+        else:
+            read_data_port_a.next = register_array[read_addr_port_a]
+
+    @always_comb
+    def combinational_read_port_b():
+        if read_addr_port_b == 0:
+            read_data_port_b.next = 0
+        else:
+            read_data_port_b.next = register_array[read_addr_port_b]
+
+    return synchronous_write, combinational_read_port_a, combinational_read_port_b
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# RV32I instruction encoding — just enough to build ADD / ADDI words in Python.
+# opcode field values are the real RV32I base-ISA encodings.
+# ─────────────────────────────────────────────────────────────────────────────
+
+OPCODE_RTYPE = 0b0110011   # register-register ops (ADD, SUB, AND, OR, ... in the full ISA)
+OPCODE_ITYPE = 0b0010011   # register-immediate ops (ADDI, ANDI, ORI, ... in the full ISA)
+
+
+def encode_r(funct7, rs2, rs1, funct3, rd, opcode):
+    return ((funct7 & 0x7F) << 25) | ((rs2 & 0x1F) << 20) | ((rs1 & 0x1F) << 15) | \
+           ((funct3 & 0x7) << 12) | ((rd & 0x1F) << 7) | (opcode & 0x7F)
+
+
+def encode_i(imm, rs1, funct3, rd, opcode):
+    return ((imm & 0xFFF) << 20) | ((rs1 & 0x1F) << 15) | \
+           ((funct3 & 0x7) << 12) | ((rd & 0x1F) << 7) | (opcode & 0x7F)
+
+
+def ADD(rd, rs1, rs2):
+    """add rd, rs1, rs2  ->  rd = rs1 + rs2"""
+    return encode_r(0b0000000, rs2, rs1, 0b000, rd, OPCODE_RTYPE)
+
+
+def SUB(rd, rs1, rs2):
+    """sub rd, rs1, rs2  ->  rd = rs1 - rs2   (same funct3 as ADD, funct7 differs)"""
+    return encode_r(0b0100000, rs2, rs1, 0b000, rd, OPCODE_RTYPE)
+
+
+def OR(rd, rs1, rs2):
+    """or rd, rs1, rs2  ->  rd = rs1 | rs2"""
+    return encode_r(0b0000000, rs2, rs1, 0b110, rd, OPCODE_RTYPE)
+
+
+def AND(rd, rs1, rs2):
+    """and rd, rs1, rs2  ->  rd = rs1 & rs2"""
+    return encode_r(0b0000000, rs2, rs1, 0b111, rd, OPCODE_RTYPE)
+
+
+def XOR(rd, rs1, rs2):
+    """xor rd, rs1, rs2  ->  rd = rs1 ^ rs2"""
+    return encode_r(0b0000000, rs2, rs1, 0b100, rd, OPCODE_RTYPE)
+
+
+# NOR / NAND / XNOR are not real RV32I instructions — the base ISA has no
+# encoding for them. Following the same trick RV32I itself uses for SUB
+# (same funct3 as ADD, funct7 flips a bit to distinguish it), each complement
+# below reuses its positive counterpart's funct3 with funct7 = 0b0100000.
+def NOR(rd, rs1, rs2):
+    """nor rd, rs1, rs2  ->  rd = ~(rs1 | rs2)   (custom encoding, not real RV32I)"""
+    return encode_r(0b0100000, rs2, rs1, 0b110, rd, OPCODE_RTYPE)
+
+
+def NAND(rd, rs1, rs2):
+    """nand rd, rs1, rs2  ->  rd = ~(rs1 & rs2)   (custom encoding, not real RV32I)"""
+    return encode_r(0b0100000, rs2, rs1, 0b111, rd, OPCODE_RTYPE)
+
+
+def XNOR(rd, rs1, rs2):
+    """xnor rd, rs1, rs2  ->  rd = ~(rs1 ^ rs2)   (custom encoding, not real RV32I)"""
+    return encode_r(0b0100000, rs2, rs1, 0b100, rd, OPCODE_RTYPE)
+
+
+# RV32M extension: real funct7 = 0b0000001 marks "M extension" ops sharing the
+# base R-type opcode. funct3 then distinguishes which one (MUL = 0b000,
+# DIV = 0b100 — matches the real RV32M encoding, so this is the actual
+# *signed* DIV, not a DIVU stand-in; the sign-correction wrapper lives in
+# rv32_core, not here — this is just the bit pattern).
+def MUL(rd, rs1, rs2):
+    """mul rd, rs1, rs2  ->  rd = (rs1 * rs2)[31:0]   (low 32 bits of product)"""
+    return encode_r(0b0000001, rs2, rs1, 0b000, rd, OPCODE_RTYPE)
+
+
+def DIV(rd, rs1, rs2):
+    """div rd, rs1, rs2  ->  rd = rs1 / rs2, signed, truncated toward zero.
+    Divide-by-zero -> -1 (all-ones). Overflow (MIN_INT / -1) -> MIN_INT."""
+    return encode_r(0b0000001, rs2, rs1, 0b100, rd, OPCODE_RTYPE)
+
+
+def ADDI(rd, rs1, imm):
+    """addi rd, rs1, imm  ->  rd = rs1 + sign_extend(imm)   (imm: -2048..2047)"""
+    return encode_i(imm, rs1, 0b000, rd, OPCODE_ITYPE)
+
+
+def LI(rd, imm):
+    """
+    li rd, imm  is an assembler pseudo-instruction, not a real opcode.
+    For imm that fits in 12 bits it expands to: addi rd, x0, imm
+    (larger constants need lui+addi, not handled yet)
+    """
+    return ADDI(rd, 0, imm)
+
+
+def two_complement_negate(value, mask):
+    """
+    -value, as a `mask`-wide two's-complement bit pattern (e.g. mask=0xFFFFFFFF
+    for 32 bits). Used by DIV's sign-correction wrapper: to negate x in an
+    n-bit unsigned register, compute (2^n - x) mod 2^n, i.e. (mask - x + 1)
+    & mask. This wraps correctly even for the one value with no positive
+    counterpart (MIN_INT negated is MIN_INT again) — deliberately so, since
+    that's exactly the property the DIV overflow case (MIN_INT / -1) relies
+    on to "fall out" of the general abs/negate path without needing its own
+    special-cased branch.
+    """
+    return (mask - value + 1) & mask
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Top-level core: decodes ADD / ADDI, wires RegisterFile <-> ALU
+# ─────────────────────────────────────────────────────────────────────────────
+
+@block
+def rv32_core(clock, reset, instruction,
+              write_enable, write_addr, write_data, core_busy,
+              retired_write_enable, retired_write_addr, retired_write_data,
+              XLEN=32, NUM_REGISTERS=32, _hierarchical_convert=False):
+    """
+    Minimal single-cycle-ish RV32I(+M subset) datapath.
+
+    Currently decodes:
+      - ADD  rd, rs1, rs2   (R-type)
+      - SUB  rd, rs1, rs2   (R-type, same funct3 as ADD, funct7 tells them apart)
+      - OR / AND / XOR       rd, rs1, rs2   (R-type)
+      - NOR / NAND / XNOR    rd, rs1, rs2   (R-type, custom: not real RV32I —
+                                              each reuses its positive counterpart's
+                                              funct3 with funct7 = 0b0100000, the
+                                              same trick RV32I itself uses for SUB)
+      - MUL rd, rs1, rs2   (R-type, RV32M subset: low 32 bits of rs1 * rs2)
+      - DIV rd, rs1, rs2   (R-type, RV32M subset: true signed division,
+                             truncated toward zero. Divide-by-zero -> -1;
+                             MIN_INT / -1 overflow -> MIN_INT unchanged. The
+                             ALU's own divider is unsigned; the abs/negate
+                             sign-correction wrapper lives here in
+                             operand_select/register_control, not in the ALU.)
+      - ADDI rd, rs1, imm   (I-type)  <- this is what the 'li' pseudo-op becomes
+
+    Timing: ADD/SUB/OR/AND/XOR/NOR/NAND/XNOR/ADDI are combinational in the ALU
+    and retire in a single clock edge, same as before. MUL is multi-cycle in
+    the ALU (a bit-serial shift-add loop that takes ~XLEN cycles), so this core
+    stalls for it: core_busy goes high the cycle after a MUL is issued and
+    stays high until the ALU's internal state machine finishes, at which point
+    the writeback commits on the same edge core_busy drops. A caller
+    (testbench or a future fetch stage) must hold `instruction` stable and
+    simply wait for core_busy to clear before presenting the next instruction.
+
+    Multi-cycle launch handshake: naively, "state==IDLE and opcode==MUL" as
+    the launch condition breaks the moment the ALU has to keep opcode parked
+    on MUL for the whole computation (out_mux needs it there to select
+    seq_result) — the very next time state returns to IDLE with opcode still
+    showing MUL, it would auto-relaunch using stale internal registers. So the
+    local `alu` copy here takes an explicit one-cycle `start` input instead;
+    launching is decoupled from opcode's live value entirely. This core drives
+    `start` from `alu_start = (instr_class in {MUL, DIV}) and not mc_busy and
+    (instruction != mc_last_instr)` — the last term specifically distinguishes
+    "the same MUL/DIV still sitting on the bus after retiring" from "a
+    genuinely new one just appeared" (including a new MUL/DIV appearing
+    immediately after the previous one commits).
+
+    write_enable / write_addr / write_data are exposed as ports rather than
+    kept internal, so a testbench (or later a data-memory stage) can observe
+    every writeback directly.
+
+    retired_write_enable / retired_write_addr / retired_write_data are a
+    *registered*, one-cycle-delayed echo of the above three, and exist to
+    dodge a real observability hazard: write_data is purely combinational,
+    derived from a live register read (via the ALU). When an instruction's
+    rd is also one of its own source registers (e.g. `addi x8, x8, -696`),
+    that same read reacts to the write it just caused, so anything sampling
+    live write_data *after* the write has landed sees a recomputed echo
+    using the already-updated register (concretely: -696 read back gives
+    -696 + -696 = -1392, not the -696 actually written) — even though the
+    register file's real stored content is correct throughout. Sampling the
+    live bus in the very same delta as the triggering clock edge avoids this,
+    but a downstream consumer (a testbench, a trace/debug port) generally
+    can't guarantee it's looking at exactly the right delta. The retired_*
+    ports solve this the way hardware trace stages normally do: latch what
+    the write bus showed going into each edge — the same pre-edge values the
+    register file's own write is using — into flip-flops. Reading those one
+    cycle later is immune to the feedback, since a flip-flop's value doesn't
+    change just because combinational logic downstream of it recomputes.
+
+    _hierarchical_convert is internal-use only, defaults to False (which
+    preserves everything above exactly as documented). When explicitly set
+    True by a Verilog-conversion script, it makes the alu/RegisterFile
+    sub-instances carry hand-written Verilog instantiation text instead of
+    being auto-inlined by MyHDL's converter — see convert_rv32_core_hierarchical.py.
+    Has zero effect on simulation; only consulted by .convert(hdl='Verilog').
+    """
+
+    ADDR_WIDTH = (NUM_REGISTERS - 1).bit_length()
+    full_mask  = (1 << XLEN) - 1
+
+    # ---- register file read ports (rs1 / rs2) ----
+    read_addr_port_a = Signal(intbv(0)[ADDR_WIDTH:])
+    read_addr_port_b = Signal(intbv(0)[ADDR_WIDTH:])
+    read_data_port_a = Signal(intbv(0)[XLEN:])
+    read_data_port_b = Signal(intbv(0)[XLEN:])
+
+    regfile_inst = RegisterFile(
+        clock, reset,
+        write_enable, write_addr, write_data,
+        read_addr_port_a, read_data_port_a,
+        read_addr_port_b, read_data_port_b,
+        NUM_REGISTERS=NUM_REGISTERS, DATA_WIDTH=XLEN)
+
+    if _hierarchical_convert:
+        from myhdl._extractHierarchy import _UserVerilogCode
+        regfile_inst.verilog_code = _UserVerilogCode(
+            """
+RegisterFile regfile_i0 (
+    .clock(clock),
+    .reset(reset),
+    .write_enable(write_enable),
+    .write_addr(write_addr),
+    .write_data(write_data),
+    .read_addr_port_a(read_addr_port_a),
+    .read_data_port_a(read_data_port_a),
+    .read_addr_port_b(read_addr_port_b),
+    .read_data_port_b(read_data_port_b)
+);
+""", {}, 'RegisterFile', None, __file__, 0)
+        # MyHDL's signal-usage analyzer walks the generator hierarchy to
+        # decide what's driven vs merely read; since it can no longer see
+        # inside the now-black-boxed RegisterFile, it would otherwise
+        # conclude these outputs are undriven and insert a default
+        # `assign sig = 0;` — which conflicts with the real driver (the
+        # regfile_i0 instance's own output port connection) and silently
+        # corrupts simulation via a multiple-driver conflict. Pre-marking
+        # them tells the analyzer they're legitimately driven elsewhere.
+        read_data_port_a._driven = 'wire'
+        read_data_port_b._driven = 'wire'
+
+    # ---- ALU ----
+    alu_operand_a = Signal(intbv(0)[XLEN:])
+    alu_operand_b = Signal(intbv(0)[XLEN:])
+    alu_carry_in  = Signal(bool(0))
+    alu_result    = Signal(intbv(0)[XLEN:])
+    alu_carry_out = Signal(bool(0))
+    alu_opcode    = Signal(t_Op.ADD)
+    alu_negative  = Signal(bool(0))
+    alu_zero      = Signal(bool(0))
+    alu_overflow  = Signal(bool(0))
+    alu_busy      = Signal(bool(0))
+    alu_start     = Signal(bool(0))
+
+    alu_inst = alu(alu_operand_a, alu_operand_b, alu_carry_in, alu_result, alu_carry_out,
+                   clock, alu_opcode, alu_negative, alu_zero, alu_overflow, alu_busy,
+                   alu_start, reset, width=XLEN)
+
+    if _hierarchical_convert:
+        from myhdl._extractHierarchy import _UserVerilogCode
+        alu_inst.verilog_code = _UserVerilogCode(
+            """
+alu alu_i0 (
+    .data_in_1(alu_operand_a),
+    .data_in_2(alu_operand_b),
+    .carry_in(alu_carry_in),
+    .operation_result(alu_result),
+    .carry_out(alu_carry_out),
+    .clock_signal(clock),
+    .opcode(alu_opcode),
+    .negative_flag(alu_negative),
+    .zero_flag(alu_zero),
+    .overflow_flag(alu_overflow),
+    .busy(alu_busy),
+    .start(alu_start),
+    .reset(reset)
+);
+""", {}, 'alu', None, __file__, 0)
+        # Same reasoning as RegisterFile's outputs above. Note alu_carry_out
+        # / alu_negative / alu_zero / alu_overflow don't need this — they're
+        # legitimately unused by rv32_core right now (no branches yet), so
+        # the analyzer's "driven but not read" warning for those is accurate
+        # and harmless, not a multiple-driver risk.
+        alu_busy._driven   = 'wire'
+        alu_result._driven = 'wire'
+
+    # ---- decoded instruction fields ----
+    opcode = Signal(intbv(0)[7:])
+    rd     = Signal(intbv(0)[5:])
+    funct3 = Signal(intbv(0)[3:])
+    rs1    = Signal(intbv(0)[5:])
+    rs2    = Signal(intbv(0)[5:])
+    funct7 = Signal(intbv(0)[7:])
+    imm_i  = Signal(intbv(0)[XLEN:])   # sign-extended I-type immediate, as an
+                                        # XLEN-bit two's-complement bit pattern
+
+    # Single register (0-10, see t_DecodedOp above) instead of 11 separate
+    # boolean is_add/is_sub/.../is_addi flags. instr_valid is a necessary
+    # companion, not scope creep: with 11 independent flags, an unrecognized
+    # instruction naturally leaves all of them false, so write_enable stays
+    # safely 0 with no extra effort. A single register needs an explicit
+    # "did decode actually recognize this" bit to preserve that same
+    # property — otherwise an unrecognized instruction would silently be
+    # classified as whatever the fallback value is (ADD) and incorrectly
+    # assert a write.
+    instr_class = Signal(t_DecodedOp.ADD)
+    instr_valid = Signal(bool(0))
+
+    # ---- multi-cycle (MUL/DIV) bookkeeping ----
+    # mc_busy tracks "a MUL/DIV is in flight"; mc_op/mc_rd latch the opcode
+    # and destination register at issue time so they stay stable in the
+    # ALU/regfile for the whole multi-cycle window, even if `instruction`
+    # doesn't hold rock steady for some reason. mc_write_enable pulses for
+    # exactly the one cycle the writeback commits on.
+    #
+    # mc_div_negate is DIV-specific: latched at launch from the operands'
+    # sign bits (sign_a XOR sign_b), but forced false when the divisor is
+    # zero, since divide-by-zero must return the ALU's raw -1 pattern
+    # unchanged regardless of the dividend's sign (see the DIV encoder's
+    # docstring). Consumed at commit time to decide whether to negate the
+    # ALU's unsigned quotient back into the correct signed result.
+    #
+    # mc_last_instr guards against a launch-detection ambiguity: `instruction`
+    # is still parked on the just-finished MUL/DIV word for one edge after
+    # commit (the caller hasn't advanced it yet), which would otherwise look
+    # identical to "a fresh MUL/DIV just appeared" and spuriously re-trigger
+    # alu_start. Latching the instruction word actually launched, and only
+    # allowing a new start when the live word differs from it, disambiguates
+    # "still the same op" from "genuinely the next instruction" — including
+    # when the next instruction is itself a different MUL/DIV.
+    mc_busy         = Signal(bool(0))
+    mc_op           = Signal(t_Op.ADD)
+    mc_rd           = Signal(intbv(0)[5:])
+    mc_write_enable = Signal(bool(0))
+    mc_last_instr   = Signal(intbv(0)[32:])
+    mc_div_negate   = Signal(bool(0))
+
+    @always_comb
+    def decode():
+        opcode.next = instruction[7:0]
+        rd.next     = instruction[12:7]
+        funct3.next = instruction[15:12]
+        rs1.next    = instruction[20:15]
+        rs2.next    = instruction[25:20]
+        funct7.next = instruction[32:25]
+
+        raw_imm = instruction[32:20]        # imm[11:0], unsigned bit pattern
+        if instruction[31]:                 # sign bit of the immediate
+            imm_i.next = raw_imm | (full_mask ^ 0xFFF)   # extend 1s into bits [XLEN-1:12]
+        else:
+            imm_i.next = raw_imm
+
+        # Priority if/elif chain, not 11 independent assignments: exactly
+        # one of these can be true for any given instruction word, so a
+        # chain (with a single instr_valid default of False, overridden
+        # only in the matching branch) is the direct translation of "which
+        # one of 11 mutually-exclusive classes is this."
+        instr_valid.next = True   # overridden to False only in the final else
+        if (opcode == OPCODE_RTYPE) and (funct3 == 0b000) and (funct7 == 0):
+            instr_class.next = t_DecodedOp.ADD
+        elif (opcode == OPCODE_RTYPE) and (funct3 == 0b000) and (funct7 == 0b0100000):
+            instr_class.next = t_DecodedOp.SUB
+        elif (opcode == OPCODE_RTYPE) and (funct3 == 0b110) and (funct7 == 0):
+            instr_class.next = t_DecodedOp.OR
+        elif (opcode == OPCODE_RTYPE) and (funct3 == 0b111) and (funct7 == 0):
+            instr_class.next = t_DecodedOp.AND
+        elif (opcode == OPCODE_RTYPE) and (funct3 == 0b100) and (funct7 == 0):
+            instr_class.next = t_DecodedOp.XOR
+        elif (opcode == OPCODE_RTYPE) and (funct3 == 0b110) and (funct7 == 0b0100000):
+            instr_class.next = t_DecodedOp.NOR
+        elif (opcode == OPCODE_RTYPE) and (funct3 == 0b111) and (funct7 == 0b0100000):
+            instr_class.next = t_DecodedOp.NAND
+        elif (opcode == OPCODE_RTYPE) and (funct3 == 0b100) and (funct7 == 0b0100000):
+            instr_class.next = t_DecodedOp.XNOR
+        elif (opcode == OPCODE_RTYPE) and (funct3 == 0b000) and (funct7 == 0b0000001):
+            instr_class.next = t_DecodedOp.MUL
+        elif (opcode == OPCODE_RTYPE) and (funct3 == 0b100) and (funct7 == 0b0000001):
+            instr_class.next = t_DecodedOp.DIV
+        elif (opcode == OPCODE_ITYPE) and (funct3 == 0):
+            instr_class.next = t_DecodedOp.ADDI
+        else:
+            instr_class.next = t_DecodedOp.ADD   # value is irrelevant here — instr_valid=False is what actually matters
+            instr_valid.next = False
+
+    @always_comb
+    def launch_control():
+        # Fires for exactly one cycle: a MUL/DIV is decoded, the core isn't
+        # already busy with one, and this instruction word hasn't already
+        # been launched (see mc_last_instr comment above).
+        alu_start.next = (((instr_class == t_DecodedOp.MUL) or (instr_class == t_DecodedOp.DIV)) and
+                           (not mc_busy) and (instruction != mc_last_instr))
+
+    @always(clock.posedge)
+    def multicycle_control():
+        mc_write_enable.next = 0   # one-cycle pulse; default off every edge
+        if reset:
+            mc_busy.next        = 0
+            mc_last_instr.next  = 0
+            mc_div_negate.next  = 0
+        elif mc_busy:
+            if not alu_busy:
+                # alu_busy just cleared, meaning the ALU's internal state
+                # machine (and therefore alu_result) settled after the
+                # previous edge — safe to commit the write this edge.
+                mc_write_enable.next = 1
+                mc_busy.next         = 0
+        elif alu_start:
+            mc_busy.next       = 1
+            mc_op.next         = t_Op.MUL if (instr_class == t_DecodedOp.MUL) else t_Op.DIV
+            mc_rd.next         = rd
+            mc_last_instr.next = instruction
+            # Latched regardless of MUL/DIV for simplicity (MUL just never
+            # consults it at commit time); computed from the live operand
+            # values at the exact launch edge, same as mc_rd is.
+            mc_div_negate.next = ((instr_class == t_DecodedOp.DIV) and
+                                   (read_data_port_a[XLEN - 1] != read_data_port_b[XLEN - 1]) and
+                                   (read_data_port_b != 0))
+
+    @always_comb
+    def operand_select():
+        # Default to prevent latches
+        alu_carry_in.next  = 0
+        alu_opcode.next    = t_Op.ADD
+        alu_operand_a.next = read_data_port_a
+        alu_operand_b.next = read_data_port_b
+
+        if mc_busy:
+            # Multi-cycle op in flight: hold the ALU's opcode steady on the
+            # latched value. It's safe for this to keep showing MUL/DIV even
+            # after completion (through the commit cycle and beyond) because
+            # alu_start — not "opcode happens to say MUL/DIV" — is what
+            # actually triggers a launch now.
+            alu_opcode.next = mc_op
+        elif instr_class == t_DecodedOp.ADDI:
+            alu_opcode.next    = t_Op.ADD
+            alu_operand_b.next = imm_i
+        elif instr_class == t_DecodedOp.MUL:
+            alu_opcode.next = t_Op.MUL
+        elif instr_class == t_DecodedOp.DIV:
+            # The ALU's divider is unsigned; feed it the operands' absolute
+            # values and let the sign get reapplied to the quotient at
+            # commit time (see mc_div_negate). This only matters at the
+            # exact launch edge — after that the ALU has already latched its
+            # own internal copies and stops re-reading these operand ports.
+            alu_opcode.next    = t_Op.DIV
+            alu_operand_a.next = (two_complement_negate(read_data_port_a, full_mask)
+                                   if read_data_port_a[XLEN - 1] else read_data_port_a)
+            alu_operand_b.next = (two_complement_negate(read_data_port_b, full_mask)
+                                   if read_data_port_b[XLEN - 1] else read_data_port_b)
+        elif instr_class == t_DecodedOp.SUB:
+            alu_opcode.next = t_Op.SUB
+        elif instr_class == t_DecodedOp.OR:
+            alu_opcode.next = t_Op.OR
+        elif instr_class == t_DecodedOp.AND:
+            alu_opcode.next = t_Op.AND
+        elif instr_class == t_DecodedOp.XOR:
+            alu_opcode.next = t_Op.XOR
+        elif instr_class == t_DecodedOp.NOR:
+            alu_opcode.next = t_Op.NOR
+        elif instr_class == t_DecodedOp.NAND:
+            alu_opcode.next = t_Op.NAND
+        elif instr_class == t_DecodedOp.XNOR:
+            alu_opcode.next = t_Op.XNOR
+        else:
+            alu_opcode.next = t_Op.ADD   # covers instr_class==ADD and the invalid/unrecognized fallback
+
+    @always_comb
+    def register_control():
+        read_addr_port_a.next = rs1
+        read_addr_port_b.next = rs2
+        write_data.next       = alu_result
+
+        if mc_busy or mc_write_enable:
+            write_addr.next   = mc_rd
+            write_enable.next = mc_write_enable
+            if (mc_op == t_Op.DIV) and mc_div_negate:
+                # alu_result holds the ALU's raw *unsigned* quotient
+                # (abs(rs1) / abs(rs2), fed in by operand_select at launch);
+                # reapply the sign here, at commit, to get the correct
+                # signed DIV result. This is a pure function of alu_result —
+                # unlike write_data's default path, it doesn't touch
+                # register_array, so it isn't exposed to the same
+                # same-register combinational-feedback hazard that motivated
+                # the retired_* ports.
+                write_data.next = two_complement_negate(alu_result, full_mask)
+        else:
+            write_addr.next   = rd
+            # instr_valid rules out the unrecognized-instruction fallback;
+            # MUL/DIV are explicitly excluded here since they're multi-cycle
+            # and only ever commit through the mc_busy/mc_write_enable branch
+            # above, not this one.
+            write_enable.next = (instr_valid and
+                                  (instr_class != t_DecodedOp.MUL) and
+                                  (instr_class != t_DecodedOp.DIV))
+
+        # Deliberately mc_busy OR mc_write_enable, not mc_busy alone.
+        # mc_write_enable is a registered pulse: multicycle_control decides
+        # to set it during the SAME edge it clears mc_busy, so it only
+        # becomes visible to other synchronous processes (like the regfile's
+        # own write) starting the *following* edge — that's just how
+        # registered signals work, one edge of latency between "decided" and
+        # "observable." That means the regfile's actual write for a
+        # multi-cycle op genuinely lands one edge after mc_busy first reads
+        # 0, not on the same edge. If core_busy dropped in step with mc_busy
+        # alone, a caller could issue a brand new instruction on that exact
+        # edge, and since both writes share one write port, one of them gets
+        # silently dropped. Keeping core_busy high through the pulse as well
+        # means the caller simply can't issue anything until the real write
+        # has already landed.
+        core_busy.next = mc_busy or mc_write_enable
+
+    @always(clock.posedge)
+    def commit_trace():
+        # Registered echo of the write bus, one cycle delayed — see the
+        # docstring note on retired_write_enable/addr/data for why this
+        # can't just be a combinational passthrough of write_enable/addr/data.
+        retired_write_enable.next = write_enable
+        retired_write_addr.next   = write_addr
+        retired_write_data.next   = write_data
+
+    return (regfile_inst, alu_inst, decode, launch_control, multicycle_control,
+            operand_select, register_control, commit_trace)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Testbench: li x1,5 / li x2,10 / add x3,x1,x2 / li x4,-3 / add x5,x4,x1
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+@block
+def test_rv32_core():
+    XLEN = 32
+
+    clock        = Signal(bool(0))
+    reset        = Signal(bool(0))
+    instruction  = Signal(intbv(0)[32:])
+    write_enable = Signal(bool(0))
+    write_addr   = Signal(intbv(0)[5:])
+    write_data   = Signal(intbv(0)[XLEN:])
+    core_busy    = Signal(bool(0))
+    ret_we       = Signal(bool(0))
+    ret_addr     = Signal(intbv(0)[5:])
+    ret_data     = Signal(intbv(0)[XLEN:])
+
+    core_inst = rv32_core(clock, reset, instruction,
+                           write_enable, write_addr, write_data, core_busy,
+                           ret_we, ret_addr, ret_data,
+                           XLEN=XLEN, NUM_REGISTERS=32)
+
+    @always(delay(5))
+    def clkgen():
+        clock.next = not clock
+
+    program = [
+        ("li   x1, 5",       LI(1, 5)),
+        ("li   x2, 10",      LI(2, 10)),
+        ("add  x3, x1, x2",  ADD(3, 1, 2)),
+        ("li   x4, -3",      LI(4, -3)),
+        ("add  x5, x4, x1",  ADD(5, 4, 1)),
+        ("sub  x6, x2, x1",  SUB(6, 2, 1)),   # 10 - 5  = 5
+        ("sub  x7, x1, x2",  SUB(7, 1, 2)),   # 5 - 10  = -5 (checks two's-complement borrow)
+        ("or   x8, x1, x2",  OR(8, 1, 2)),    # 0b0101 | 0b1010 = 0b1111 = 15
+        ("and  x9, x1, x2",  AND(9, 1, 2)),   # 0b0101 & 0b1010 = 0b0000 = 0
+        ("xor  x10, x1, x2", XOR(10, 1, 2)),  # 0b0101 ^ 0b1010 = 0b1111 = 15
+        ("nor  x11, x1, x2", NOR(11, 1, 2)),  # ~15  (as a 32-bit value)
+        ("nand x12, x1, x2", NAND(12, 1, 2)), # ~0   (as a 32-bit value)
+        ("xnor x13, x1, x2", XNOR(13, 1, 2)), # ~15  (as a 32-bit value)
+        ("mul  x14, x1, x2", MUL(14, 1, 2)),  # 5 * 10 = 50 (multi-cycle)
+        ("mul  x16, x2, x2", MUL(16, 2, 2)),  # 10 * 10 = 100, back-to-back MUL
+
+        # --- DIV coverage ---
+        ("div  x17, x2, x1",  DIV(17, 2, 1)),   # 10 / 5 = 2          (plain DIV)
+        ("div  x18, x1, x9",  DIV(18, 1, 9)),   # 5 / 0  = -1         (DIV by zero; x9=0 from the AND above)
+
+        ("div  x19, x14, x6", DIV(19, 14, 6)),  # 50 / 5 = 10  \\ back-to-back
+        ("div  x20, x19, x6", DIV(20, 19, 6)),  # 10 / 5 = 2   //  DIV -> DIV
+
+        ("div  x21, x14, x6", DIV(21, 14, 6)),  # 50 / 5 = 10
+        ("add  x21, x21, x21", ADD(21, 21, 21)),# 10 + 10 = 20        (single-cycle op right after DIV,
+                                                                        #  reusing rd as both source registers —
+                                                                        #  the exact shape Step 0 fixed)
+
+        ("mul  x22, x6, x6",  MUL(22, 6, 6)),   # 5 * 5 = 25
+        ("div  x23, x22, x6", DIV(23, 22, 6)),  # 25 / 5 = 5          (MUL immediately followed by DIV)
+
+        ("div  x24, x14, x6", DIV(24, 14, 6)),  # 50 / 5 = 10
+        ("mul  x25, x24, x6", MUL(25, 24, 6)),  # 10 * 5 = 50         (DIV immediately followed by MUL)
+    ]
+
+    def to_signed(value, width):
+        return value - (1 << width) if value & (1 << (width - 1)) else value
+
+    @instance
+    def stimulus():
+        reset.next = 1
+        yield clock.posedge
+        reset.next = 0
+
+        print(f"{'instruction':<18} | writes | signed value")
+        print("-" * 44)
+
+        for asm_text, word in program:
+            instruction.next = word
+
+            yield clock.posedge
+            yield delay(1)
+
+            # Multi-cycle ops (MUL) need to wait for core_busy to clear
+            # before presenting the next instruction; single-cycle ops skip
+            # this loop since core_busy never goes high for them.
+            while core_busy:
+                yield clock.posedge
+                yield delay(1)
+
+            # ret_we/ret_addr/ret_data are a registered mirror of the write
+            # bus, captured using the exact same pre-edge values the
+            # register file's own write used (see rv32_core's docstring on
+            # retired_*) — so they're already correct right here, without
+            # needing a further edge, and unaffected by the same-register
+            # echo hazard that live write_data has.
+            if ret_we:
+                signed_val = to_signed(int(ret_data), XLEN)
+                print(f"{asm_text:<18} | x{int(ret_addr):<5} | {signed_val}")
+
+        raise StopSimulation()
+
+    return core_inst, clkgen, stimulus
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Randomized self-checking testbench: random ADD/SUB/OR/AND/XOR/NOR/NAND/XNOR/
+# ADDI/MUL instructions, checked each cycle against a plain-Python reference
+# model of the register file (mirrors the random-stimulus style used in
+# test_alu / bar_test). MUL additionally exercises the core_busy handshake
+# since it's multi-cycle in the ALU.
+# ─────────────────────────────────────────────────────────────────────────────
+
+import random
+
+
+@block
+def test_rv32_core_random(num_instructions=30, seed=None):
+    XLEN = 32
+    full_mask = (1 << XLEN) - 1
+
+    if seed is not None:
+        random.seed(seed)
+
+    clock        = Signal(bool(0))
+    reset        = Signal(bool(0))
+    instruction  = Signal(intbv(0)[32:])
+    write_enable = Signal(bool(0))
+    write_addr   = Signal(intbv(0)[5:])
+    write_data   = Signal(intbv(0)[XLEN:])
+    core_busy    = Signal(bool(0))
+    ret_we       = Signal(bool(0))
+    ret_addr     = Signal(intbv(0)[5:])
+    ret_data     = Signal(intbv(0)[XLEN:])
+
+    core_inst = rv32_core(clock, reset, instruction,
+                           write_enable, write_addr, write_data, core_busy,
+                           ret_we, ret_addr, ret_data,
+                           XLEN=XLEN, NUM_REGISTERS=32)
+
+    @always(delay(5))
+    def clkgen():
+        clock.next = not clock
+
+    def to_signed(value, width):
+        return value - (1 << width) if value & (1 << (width - 1)) else value
+
+    def rv32_div(a_val, b_val, width, mask):
+        # Deliberately mirrors the hardware's own abs/negate algorithm
+        # (see two_complement_negate and DIV's decode/commit logic) rather
+        # than using Python's `//`, which floors instead of truncating
+        # toward zero — e.g. -7 // 2 == -4 in Python but RISC-V DIV wants
+        # -3. Using the same algorithm as the hardware means this model is
+        # checking that the implementation is *consistent* and *robust
+        # against interaction bugs* (multi-cycle adjacency, same-register
+        # hazards, etc.), which is this testbench's actual job — DIV's
+        # numeric correctness in isolation was already hand-verified
+        # separately against 7 cases including the MIN_INT/-1 overflow edge.
+        if b_val == 0:
+            return mask
+        sign_a = (a_val >> (width - 1)) & 1
+        sign_b = (b_val >> (width - 1)) & 1
+        abs_a = two_complement_negate(a_val, mask) if sign_a else a_val
+        abs_b = two_complement_negate(b_val, mask) if sign_b else b_val
+        quotient = abs_a // abs_b
+        if sign_a != sign_b:
+            quotient = two_complement_negate(quotient, mask)
+        return quotient & mask
+
+    @instance
+    def stimulus():
+        # Reference model: plain Python list standing in for the 32 registers.
+        # model[0] is never written, mirroring x0's hardwired-zero behaviour.
+        model = [0] * 32
+
+        reset.next = 1
+        yield clock.posedge
+        reset.next = 0
+
+        passed, failed = 0, 0
+
+        print(f"{'#':>3} | {'instr':<18} | rd | expected | got | result")
+        print("-" * 58)
+
+        for i in range(num_instructions):
+            op  = random.choice(['add', 'sub', 'or', 'and', 'xor',
+                                  'nor', 'nand', 'xnor', 'addi', 'mul', 'div'])
+            rd  = random.randrange(0, 32)
+            rs1 = random.randrange(0, 32)
+            rs2 = random.randrange(0, 32)
+            imm = random.randrange(-2048, 2048)
+
+            # Bias toward operand shapes that uniform random sampling would
+            # only hit by chance (1/32 per slot) but that surfaced real bugs
+            # during development: rd doubling as one of its own sources, and
+            # (for DIV specifically) a zero divisor. x0 is hardwired zero,
+            # so pointing rs2 at register 0 is a guaranteed divide-by-zero
+            # test regardless of what's actually been written elsewhere.
+            bias = random.random()
+            if bias < 0.15:
+                rs1 = rd
+            elif bias < 0.30:
+                rs2 = rd
+            if op == 'div' and random.random() < 0.25:
+                rs2 = 0
+
+            a_val = model[rs1]   # value rs1 holds *before* this instruction retires
+            b_val = model[rs2]
+
+            if op == 'add':
+                word     = ADD(rd, rs1, rs2)
+                asm_text = f"add  x{rd}, x{rs1}, x{rs2}"
+                expected = (a_val + b_val) & full_mask
+            elif op == 'sub':
+                word     = SUB(rd, rs1, rs2)
+                asm_text = f"sub  x{rd}, x{rs1}, x{rs2}"
+                expected = (a_val - b_val) & full_mask
+            elif op == 'or':
+                word     = OR(rd, rs1, rs2)
+                asm_text = f"or   x{rd}, x{rs1}, x{rs2}"
+                expected = (a_val | b_val) & full_mask
+            elif op == 'and':
+                word     = AND(rd, rs1, rs2)
+                asm_text = f"and  x{rd}, x{rs1}, x{rs2}"
+                expected = (a_val & b_val) & full_mask
+            elif op == 'xor':
+                word     = XOR(rd, rs1, rs2)
+                asm_text = f"xor  x{rd}, x{rs1}, x{rs2}"
+                expected = (a_val ^ b_val) & full_mask
+            elif op == 'nor':
+                word     = NOR(rd, rs1, rs2)
+                asm_text = f"nor  x{rd}, x{rs1}, x{rs2}"
+                expected = (~(a_val | b_val)) & full_mask
+            elif op == 'nand':
+                word     = NAND(rd, rs1, rs2)
+                asm_text = f"nand x{rd}, x{rs1}, x{rs2}"
+                expected = (~(a_val & b_val)) & full_mask
+            elif op == 'xnor':
+                word     = XNOR(rd, rs1, rs2)
+                asm_text = f"xnor x{rd}, x{rs1}, x{rs2}"
+                expected = (~(a_val ^ b_val)) & full_mask
+            elif op == 'mul':
+                word     = MUL(rd, rs1, rs2)
+                asm_text = f"mul  x{rd}, x{rs1}, x{rs2}"
+                expected = (a_val * b_val) & full_mask
+            elif op == 'div':
+                word     = DIV(rd, rs1, rs2)
+                asm_text = f"div  x{rd}, x{rs1}, x{rs2}"
+                expected = rv32_div(a_val, b_val, XLEN, full_mask)
+            else:  # addi
+                word     = ADDI(rd, rs1, imm)
+                asm_text = f"addi x{rd}, x{rs1}, {imm}"
+                expected = (a_val + imm) & full_mask
+
+            instruction.next = word
+
+            yield clock.posedge
+            yield delay(1)
+
+            # MUL/DIV are multi-cycle: wait for core_busy to clear before
+            # presenting the next instruction. Single-cycle ops skip this
+            # loop entirely.
+            while core_busy:
+                yield clock.posedge
+                yield delay(1)
+
+            # ret_we/ret_addr/ret_data are a registered mirror of the write
+            # bus, captured from the exact same pre-edge values the register
+            # file's own write used (see rv32_core's docstring on
+            # retired_*) — reading live write_data here instead would be
+            # misleading whenever rd is also a source register.
+            got_addr = int(ret_addr)
+            got_data = int(ret_data)
+            ok = (bool(ret_we) and got_addr == rd and got_data == expected)
+
+            print(f"{i:>3} | {asm_text:<18} | x{rd:<2} | {to_signed(expected, XLEN):>9} | "
+                  f"{to_signed(got_data, XLEN):>9} | {'PASS' if ok else 'FAIL'}")
+
+            if ok:
+                passed += 1
+            else:
+                failed += 1
+
+            if rd != 0:      # x0 stays hardwired to 0, same as in silicon
+                model[rd] = expected
+
+        print("-" * 58)
+        print(f"{passed} passed, {failed} failed out of {num_instructions}")
+
+        raise StopSimulation()
+
+    return core_inst, clkgen, stimulus
+
+
+if __name__ == "__main__":
+    print("=== Fixed program ===")
+    tb = test_rv32_core()
+    tb.config_sim(trace=True)
+    tb.run_sim()
+
+    print("\n=== Randomized self-checking test ===")
+    tb_random = test_rv32_core_random(num_instructions=30, seed=42)
+    tb_random.config_sim(trace=True)
+    tb_random.run_sim()
